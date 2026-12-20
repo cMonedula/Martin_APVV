@@ -27,13 +27,13 @@ volumeName = [];
 %% uvodny check priecinkov na data
 
 status = 0;
-while status == 0
+if ~isfolder('savedData')
     status = mkdir('savedData'); %vytvori priecinok na ukladanie volume vystupov vo formate .nii
 end
 
 status = mkdir('sourceData'); %vytvori priecinok kam idu data s ktorymi pracujeme, ak este neexistuje
-sourceContent = dir('sourceData'); %nacita si obsah priecinku so vstupnymi datami
-sourceContent(1:2) = []; %vymaze prve dva zbytocne prvky zo zoznamu priecinkov (. a ..)
+sourceContent = dir('sourceData');
+sourceContent = sourceContent([sourceContent.isdir] & ~ismember({sourceContent.name}, {'.', '..'}));
 
 if status == 0 || sum([sourceContent.isdir]) == 0
     logMsg("Vstupné dáta neboli úspešne načítané. Naplňte vstupný priečinok sourceData DICOM snímkami rozdelenými do podpriečinkov a znovu spustite ich načítavanie.");
@@ -53,12 +53,12 @@ if sourceCount > 0
     end
 end
 
-volumeContent = dir('savedData'); %nacita si obsah priecinku so spracovanymi volume datami
-volumeContent(1:2) = []; %vymaze prve dva zbytocne prvky zo zoznamu priecinkov (. a ..)
+volumeContent = dir(fullfile('savedData', '*.mat'));
+volumeContent = volumeContent(~[volumeContent.isdir]);
 volumeCount = length(volumeContent);
 
 if volumeCount > 0
-    volumeName = strings(1, sourceCount); 
+    volumeName = strings(1, volumeCount); 
 
     for i = 1:volumeCount
         volumePath = string(volumeContent(i).folder);
