@@ -74,17 +74,13 @@ function isDense = resolveIsDense(modelBuf)
     end
 end
 
-function [pointState, cullState] = resolveControlStates(method, isDense, isEnabled)
+function [pointState, cullState] = resolveControlStates(method, ~, isEnabled)
     if ~isEnabled
         pointState = "off";
         cullState = "off";
     elseif method == "surf"
         pointState = "off";
-        if isDense
-            cullState = "on";
-        else
-            cullState = "off";
-        end
+        cullState = "off";
     else
         pointState = "on";
         cullState = "on";

@@ -1,7 +1,16 @@
-function volumeData = loadSavedModels(app, volumeData, uhOhFcn)
+function volumeData = loadSavedModels(app, volumeData, uhOhFcn, allowMismatch)
 %LOADSAVEDMODELS Nacita vybrane ulozene modely zo savedData a prekresli ich.
-%   Podporuje novy kompaktny format (Volume, x_vec, y_vec, z_vec) aj starsi
-%   format (Volume, X_grid, Y_grid, Z_grid).
+%   Podporuje novy kompaktny format (Volume, x_vec, y_vec, z_vec, volitelne
+%   metadata) aj starsi format (Volume, X_grid, Y_grid, Z_grid).
+
+    if nargin < 4
+        allowMismatch = [];
+    end
+
+    [acquired, lockCleanup] = acquireUiLock(app); %#ok<ASGLU>
+    if ~acquired
+        return;
+    end
 
     if isprop(app.ZobrazitVybraneButton, 'Value')
         shouldLoad = logical(app.ZobrazitVybraneButton.Value);
@@ -13,7 +22,7 @@ function volumeData = loadSavedModels(app, volumeData, uhOhFcn)
         return;
     end
 
-    if ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+    if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
         prevPointer = app.UIFigure.Pointer;
         app.UIFigure.Pointer = 'watch';
         cleanupPtr = onCleanup(@() restorePointer(app.UIFigure, prevPointer)); %#ok<NASGU>
@@ -40,7 +49,7 @@ function volumeData = loadSavedModels(app, volumeData, uhOhFcn)
         catch ME
             app.modelView = [];
             volumeData.HlavnyZobrazeny = false;
-            if ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+            if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
                 app.UIFigure.Pointer = 'arrow';
                 drawnow;
             end
@@ -67,7 +76,7 @@ function volumeData = loadSavedModels(app, volumeData, uhOhFcn)
         catch ME
             app.modelViewOverlay = [];
             volumeData.OverlayZobrazeny = false;
-            if ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+            if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
                 app.UIFigure.Pointer = 'arrow';
                 drawnow;
             end
@@ -80,19 +89,109 @@ function volumeData = loadSavedModels(app, volumeData, uhOhFcn)
         app.ViditelnostOverlaySwitch.Value = 'Off';
     end
 
+    SUPPORTED_FORMAT_VERSION = 2;
+    legacyNames = {};
+    newerNames = {};
+    if volumeData.HlavnyZobrazeny && isstruct(app.modelView) && isfield(app.modelView, 'formatVersion')
+        if app.modelView.formatVersion < SUPPORTED_FORMAT_VERSION
+            legacyNames{end + 1} = char(mainName);
+        elseif app.modelView.formatVersion > SUPPORTED_FORMAT_VERSION
+            newerNames{end + 1} = char(mainName);
+        end
+    end
+    if volumeData.OverlayZobrazeny && isstruct(app.modelViewOverlay) && isfield(app.modelViewOverlay, 'formatVersion')
+        if app.modelViewOverlay.formatVersion < SUPPORTED_FORMAT_VERSION
+            legacyNames{end + 1} = char(overlayName);
+        elseif app.modelViewOverlay.formatVersion > SUPPORTED_FORMAT_VERSION
+            newerNames{end + 1} = char(overlayName);
+        end
+    end
+
+    if ~isempty(legacyNames)
+        if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
+            app.UIFigure.Pointer = 'arrow';
+            drawnow;
+        end
+        uhOhFcn(sprintf( ...
+            "Upozornenie: %s bol uložený v staršom neoverziovanom formáte .mat (bez metadát o pôvode). Zobrazí sa v režime kompatibility; odporúčame ho uložiť znova. Odsúhlaste pokračovanie.", ...
+            strjoin(legacyNames, ', ')));
+        if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
+            app.UIFigure.Pointer = 'watch';
+            drawnow;
+        end
+    end
+
+    if ~isempty(newerNames)
+        if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
+            app.UIFigure.Pointer = 'arrow';
+            drawnow;
+        end
+        uhOhFcn(sprintf( ...
+            "Upozornenie: %s používa novšiu verziu formátu .mat než táto aplikácia podporuje (verzia %d). Niektoré údaje sa nemusia načítať správne. Odsúhlaste pokračovanie.", ...
+            strjoin(newerNames, ', '), SUPPORTED_FORMAT_VERSION));
+        if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
+            app.UIFigure.Pointer = 'watch';
+            drawnow;
+        end
+    end
+
+    overlayCancelled = false;
+    if volumeData.HlavnyZobrazeny && volumeData.OverlayZobrazeny
+        metaMain = getStructOrEmpty(app.modelView, 'metadata');
+        metaOverlay = getStructOrEmpty(app.modelViewOverlay, 'metadata');
+        bboxMain = computeModelBBox(app.modelView);
+        bboxOverlay = computeModelBBox(app.modelViewOverlay);
+        compat = checkSpatialCompatibility(metaMain, metaOverlay, bboxMain, bboxOverlay);
+
+        if ~compat.isCompatible
+            proceed = true;
+            if ~isempty(allowMismatch)
+                proceed = logical(allowMismatch);
+            elseif ~isempty(app.UIFigure) && isUiFig(app.UIFigure)
+                app.UIFigure.Pointer = 'arrow';
+                drawnow;
+                choice = uiconfirm(app.UIFigure, ...
+                    sprintf('%s\n\nChcete modely napriek tomu preložiť?', compat.message), ...
+                    'Nekompatibilné modely', ...
+                    'Options', {'Pokračovať', 'Zrušiť preloženie'}, ...
+                    'DefaultOption', 2, ...
+                    'CancelOption', 2, ...
+                    'Icon', 'warning');
+                proceed = strcmp(choice, 'Pokračovať');
+                if proceed
+                    app.UIFigure.Pointer = 'watch';
+                    drawnow;
+                end
+            end
+            if ~proceed
+                app.modelViewOverlay = [];
+                volumeData.OverlayZobrazeny = false;
+                app.ViditelnostOverlaySwitch.Value = 'Off';
+                overlayCancelled = true;
+            end
+        end
+    end
+
     success = true;
+    drawOk = false;
     try
-        redrawModelView(app, volumeData, uhOhFcn);
+        drawOk = redrawModelView(app, volumeData, uhOhFcn, true);
     catch ME
         success = false;
-        if ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+        if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
             app.UIFigure.Pointer = 'arrow';
             drawnow;
         end
         uhOhFcn(sprintf("Chyba pri vykresľovaní modelu: %s", ME.message));
     end
 
-    if success && (volumeData.HlavnyZobrazeny || volumeData.OverlayZobrazeny)
+    if overlayCancelled && success && drawOk
+        if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
+            app.UIFigure.Pointer = 'arrow';
+            drawnow;
+        end
+        uhOhFcn("Preloženie bolo zrušené pre nezhodu metadát alebo polohy. Zobrazujem iba hlavný model.");
+    elseif success && drawOk && (volumeData.HlavnyZobrazeny || volumeData.OverlayZobrazeny)
         app.Stav.Text = "Model zobrazený.";
     end
 end
@@ -148,17 +247,74 @@ function modelStruct = readSavedModelFile(filePath)
             filePath, strjoin(missing, ', '));
     end
 
+    if isfield(loadedData, 'metadata') && isstruct(loadedData.metadata)
+        metadata = loadedData.metadata;
+    else
+        metadata = struct();
+    end
+
+    if isfield(loadedData, 'formatVersion') && isscalar(loadedData.formatVersion) ...
+            && isnumeric(loadedData.formatVersion) && isfinite(loadedData.formatVersion)
+        fileVer = double(loadedData.formatVersion);
+    elseif isfield(metadata, 'formatVersion') && isscalar(metadata.formatVersion) ...
+            && isnumeric(metadata.formatVersion) && isfinite(metadata.formatVersion)
+        fileVer = double(metadata.formatVersion);
+    else
+        fileVer = 1;
+    end
+
     volSingle = single(loadedData.Volume);
     modelStruct = struct( ...
         'Volume', volSingle, ...
         'X_grid', x_vec, ...
         'Y_grid', y_vec, ...
         'Z_grid', z_vec, ...
-        'stats', computeModelStats(volSingle));
+        'stats', computeModelStats(volSingle), ...
+        'metadata', metadata, ...
+        'formatVersion', fileVer, ...
+        'isLegacyFormat', fileVer < 2);
+end
+
+function s = getStructOrEmpty(parent, fieldName)
+    if isstruct(parent) && isfield(parent, fieldName) && isstruct(parent.(fieldName))
+        s = parent.(fieldName);
+    else
+        s = struct();
+    end
+end
+
+function bbox = computeModelBBox(modelBuf)
+    bbox = [];
+    if ~isstruct(modelBuf) ...
+            || ~isfield(modelBuf, 'X_grid') ...
+            || ~isfield(modelBuf, 'Y_grid') ...
+            || ~isfield(modelBuf, 'Z_grid')
+        return;
+    end
+    xv = double(modelBuf.X_grid(:));
+    yv = double(modelBuf.Y_grid(:));
+    zv = double(modelBuf.Z_grid(:));
+    if isempty(xv) || isempty(yv) || isempty(zv)
+        return;
+    end
+    bbox = [min(xv), max(xv); min(yv), max(yv); min(zv), max(zv)];
+end
+
+function tf = isUiFig(fig)
+    tf = false;
+    if isempty(fig) || ~isgraphics(fig)
+        return;
+    end
+    try
+        tf = logical(matlab.ui.internal.isUIFigure(fig)) ...
+            && isprop(fig, 'Visible') && strcmpi(char(string(fig.Visible)), 'on');
+    catch
+        tf = false;
+    end
 end
 
 function restorePointer(fig, prevPointer)
-    if ~isempty(fig) && isvalid(fig)
+    if ~isempty(fig) && isgraphics(fig)
         fig.Pointer = prevPointer;
     end
 end

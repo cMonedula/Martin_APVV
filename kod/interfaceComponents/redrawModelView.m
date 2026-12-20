@@ -1,7 +1,21 @@
-function redrawModelView(app, volumeData, uhOhFcn)
+function ok = redrawModelView(app, volumeData, uhOhFcn, isNested)
 %REDRAWMODELVIEW Prekresli hlavny a prelozeny model v app.UIAxes.
+%   Vrati ok = true, ak vykreslenie prebehlo bez chyby.
 
-    if ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+    ok = false;
+
+    if nargin < 4
+        isNested = false;
+    end
+
+    if ~isNested
+        [acquired, lockCleanup] = acquireUiLock(app); %#ok<ASGLU>
+        if ~acquired
+            return;
+        end
+    end
+
+    if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
         prevPointer = app.UIFigure.Pointer;
         app.UIFigure.Pointer = 'watch';
         cleanupPtr = onCleanup(@() restorePointer(app.UIFigure, prevPointer)); %#ok<NASGU>
@@ -23,7 +37,32 @@ function redrawModelView(app, volumeData, uhOhFcn)
     anyError = false;
     anyDrawn = false;
 
+    [sliceView, sliceBounds] = syncSliceControls(app, volumeData, "sync");
+
     if volumeData.HlavnyZobrazeny || volumeData.OverlayZobrazeny
+        mainMethod = "scatter";
+        if isstruct(app.zobrazenieVlastnosti) && isfield(app.zobrazenieVlastnosti, 'Hlavny') ...
+                && isfield(app.zobrazenieVlastnosti.Hlavny, 'renderMethod')
+            mainMethod = lower(strtrim(string(app.zobrazenieVlastnosti.Hlavny.renderMethod)));
+        end
+        if isprop(app, 'MetodaDropDown')
+            mainMethod = lower(strtrim(string(app.MetodaDropDown.Value)));
+        end
+
+        overlayMethod = "scatter";
+        if isstruct(app.zobrazenieVlastnosti) && isfield(app.zobrazenieVlastnosti, 'Overlay') ...
+                && isfield(app.zobrazenieVlastnosti.Overlay, 'renderMethod')
+            overlayMethod = lower(strtrim(string(app.zobrazenieVlastnosti.Overlay.renderMethod)));
+        end
+        if isprop(app, 'MetodaOverlayDropDown')
+            overlayMethod = lower(strtrim(string(app.MetodaOverlayDropDown.Value)));
+        end
+
+        bothSurf = volumeData.HlavnyZobrazeny && volumeData.OverlayZobrazeny ...
+            && strcmp(app.ViditelnostSwitch.Value, 'On') ...
+            && strcmp(app.ViditelnostOverlaySwitch.Value, 'On') ...
+            && (mainMethod == "surf") && (overlayMethod == "surf");
+
         if volumeData.HlavnyZobrazeny
             setMainControlsEnable(app, "on");
             if isprop(app, 'MetodaDropDown')
@@ -49,6 +88,9 @@ function redrawModelView(app, volumeData, uhOhFcn)
             syncRenderMethodControls(app, 'main', true);
 
             if strcmp(app.ViditelnostSwitch.Value, 'On') && hasMain
+                app.zobrazenieVlastnosti.Hlavny.sliceView = sliceView;
+                app.zobrazenieVlastnosti.Hlavny.isOverlay = false;
+                app.zobrazenieVlastnosti.Hlavny.overlayOffsetBothSides = false;
                 app.Stav.Text = "Vykresľujem hlavný model...";
                 drawnow;
                 try
@@ -62,12 +104,12 @@ function redrawModelView(app, volumeData, uhOhFcn)
                     anyDrawn = true;
                 catch ME
                     anyError = true;
-                    if ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+                    if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
                         app.UIFigure.Pointer = 'arrow';
                         drawnow;
                     end
                     uhOhFcn(sprintf("Chyba pri vykresľovaní modelu: %s", ME.message));
-                    if volumeData.OverlayZobrazeny && ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+                    if volumeData.OverlayZobrazeny && ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
                         app.UIFigure.Pointer = 'watch';
                     end
                 end
@@ -101,6 +143,9 @@ function redrawModelView(app, volumeData, uhOhFcn)
             syncRenderMethodControls(app, 'overlay', true);
 
             if strcmp(app.ViditelnostOverlaySwitch.Value, 'On') && hasOverlay
+                app.zobrazenieVlastnosti.Overlay.sliceView = sliceView;
+                app.zobrazenieVlastnosti.Overlay.isOverlay = true;
+                app.zobrazenieVlastnosti.Overlay.overlayOffsetBothSides = bothSurf;
                 app.Stav.Text = "Vykresľujem preložený model...";
                 drawnow;
                 try
@@ -114,7 +159,7 @@ function redrawModelView(app, volumeData, uhOhFcn)
                     anyDrawn = true;
                 catch ME
                     anyError = true;
-                    if ~isempty(app.UIFigure) && isvalid(app.UIFigure)
+                    if ~isempty(app.UIFigure) && isgraphics(app.UIFigure)
                         app.UIFigure.Pointer = 'arrow';
                         drawnow;
                     end
@@ -141,12 +186,20 @@ function redrawModelView(app, volumeData, uhOhFcn)
         view(app.UIAxes, 3);
     end
     grid(app.UIAxes, 'on');
-    axis(app.UIAxes, 'equal');
+    if ~isempty(sliceBounds) && anyDrawn
+        daspect(app.UIAxes, [1 1 1]);
+        xlim(app.UIAxes, sliceBounds.xLim);
+        ylim(app.UIAxes, sliceBounds.yLim);
+        zlim(app.UIAxes, sliceBounds.zLim);
+    else
+        axis(app.UIAxes, 'equal');
+    end
     app.UIAxes.XLabel.String = 'Os X (RL)';
     app.UIAxes.YLabel.String = 'Os Y (AP)';
     app.UIAxes.ZLabel.String = 'Os Z (FH)';
 
     hold(app.UIAxes, 'off');
+    ok = ~anyError;
 end
 
 function [props, clim] = syncThresholdControls(stats, slider, minSpinner, maxSpinner, props)
@@ -155,9 +208,19 @@ function [props, clim] = syncThresholdControls(stats, slider, minSpinner, maxSpi
         return;
     end
 
-    wMin = stats.clim(1);
-    wMax = stats.clim(2);
     clim = stats.clim;
+
+    if isfield(stats, 'vMin') && isfield(stats, 'vMax') ...
+            && isfinite(stats.vMin) && isfinite(stats.vMax)
+        wMin = double(stats.vMin);
+        wMax = double(stats.vMax);
+    else
+        wMin = double(clim(1));
+        wMax = double(clim(2));
+    end
+    if wMax <= wMin
+        wMax = wMin + 1;
+    end
 
     isRange = isa(slider, 'matlab.ui.control.RangeSlider') || numel(slider.Value) == 2;
     oldLim = double(slider.Limits);
@@ -199,12 +262,17 @@ function [props, clim] = syncThresholdControls(stats, slider, minSpinner, maxSpi
             relHigh = 1;
         end
 
-        if abs(wMin) < 1e-9 && abs(wMax - 1) < 1e-9
+        climRange = double(clim(2)) - double(clim(1));
+        if ~isfinite(climRange) || climRange <= 0
+            climRange = range;
+        end
+
+        if abs(clim(1)) < 1e-9 && abs(clim(2) - 1) < 1e-9
             newStep = 0.05;
         else
-            newStep = round(range / 100, 1, 'significant');
+            newStep = round(climRange / 100, 1, 'significant');
             if newStep <= 0 || ~isfinite(newStep)
-                newStep = range / 20;
+                newStep = climRange / 20;
             end
         end
         safeStep = min(max(newStep, eps(max(1, abs(wMax)))), range);
@@ -236,8 +304,16 @@ function [props, clim] = syncThresholdControls(stats, slider, minSpinner, maxSpi
         slider.MajorTicksMode = 'auto';
         slider.MinorTicksMode = 'auto';
 
-        newLow = min(max(wMin + relLow * range, wMin), wMax);
-        newHigh = min(max(wMin + relHigh * range, newLow), wMax);
+        if relLow <= 1e-9
+            newLow = wMin;
+        else
+            newLow = min(max(double(clim(1)) + relLow * climRange, wMin), wMax);
+        end
+        if relHigh >= 1 - 1e-9
+            newHigh = wMax;
+        else
+            newHigh = min(max(wMin + relHigh * range, newLow), wMax);
+        end
 
         if isRange
             slider.Value = [newLow, newHigh];
@@ -328,7 +404,7 @@ function setOverlayControlsEnable(app, state)
 end
 
 function restorePointer(fig, prevPointer)
-    if ~isempty(fig) && isvalid(fig)
+    if ~isempty(fig) && isgraphics(fig)
         fig.Pointer = prevPointer;
     end
 end

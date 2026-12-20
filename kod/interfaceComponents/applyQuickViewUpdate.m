@@ -1,7 +1,7 @@
-function handled = applyQuickViewUpdate(app, action, targetRole, volumeData, uhOhFcn)
+function [handled, app] = applyQuickViewUpdate(app, action, targetRole, volumeData, uhOhFcn)
 %APPLYQUICKVIEWUPDATE Okamzita zmena zobrazenia priamo na ulozenom objekte.
 %   Obide cla() a plne prekreslenie pre rychle zmeny pozadia, viditelnosti,
-%   velkosti bodov a tvaru markerov.
+%   velkosti bodov, tvaru markerov a polohy/hrubky ortogonalnych rezov.
 
     arguments
         app
@@ -15,7 +15,7 @@ function handled = applyQuickViewUpdate(app, action, targetRole, volumeData, uhO
 
     switch lower(strtrim(action))
         case "background"
-            if isprop(app, 'UIAxes') && ~isempty(app.UIAxes) && isvalid(app.UIAxes)
+            if hasAttr(app, 'UIAxes') && ~isempty(app.UIAxes) && isgraphics(app.UIAxes)
                 app.UIAxes.Color = app.zobrazenieVlastnosti.FarbaPozadia;
                 handled = true;
             end
@@ -83,7 +83,178 @@ function handled = applyQuickViewUpdate(app, action, targetRole, volumeData, uhO
                 set(h, 'Marker', mk);
                 handled = true;
             end
+
+        case {"slices", "resetslices"}
+            if ~hasAttr(app, 'UIAxes') || isempty(app.UIAxes) || ~isgraphics(app.UIAxes)
+                return;
+            end
+            isReset = strcmpi(strtrim(action), "resetslices");
+            if isReset
+                [sliceView, sliceBounds, app] = syncSliceControls(app, volumeData, "reset");
+            else
+                [sliceView, sliceBounds, app] = syncSliceControls(app, volumeData, "read");
+            end
+
+            mainActive = isRoleVisible(app, volumeData, "main");
+            overlayActive = isRoleVisible(app, volumeData, "overlay");
+            mainMethod = getRoleMethod(app, "main");
+            overlayMethod = getRoleMethod(app, "overlay");
+            bothSurf = mainActive && overlayActive && (mainMethod == "surf") && (overlayMethod == "surf");
+
+            wasHeld = ishold(app.UIAxes);
+            hold(app.UIAxes, 'on');
+            cleanupHold = onCleanup(@() restoreHold(app.UIAxes, wasHeld)); %#ok<NASGU>
+
+            if mainActive
+                app = updateRoleSlices(app, "main", mainMethod, sliceView, false, false);
+            end
+            if overlayActive
+                app = updateRoleSlices(app, "overlay", overlayMethod, sliceView, true, bothSurf);
+            end
+
+            if ~isempty(sliceBounds)
+                daspect(app.UIAxes, [1 1 1]);
+                xlim(app.UIAxes, sliceBounds.xLim);
+                ylim(app.UIAxes, sliceBounds.yLim);
+                zlim(app.UIAxes, sliceBounds.zLim);
+            end
+
+            if hasAttr(app, 'Stav') && ~isempty(app.Stav)
+                if isReset
+                    app.Stav.Text = "Polohy rezov obnovené.";
+                else
+                    app.Stav.Text = "Rezy aktualizované.";
+                end
+            end
+            handled = true;
     end
+end
+
+function app = updateRoleSlices(app, roleName, method, sliceView, isOverlay, offsetBothSides)
+    if strcmpi(roleName, "main")
+        propField = 'Hlavny';
+        bufField = 'modelView';
+    else
+        propField = 'Overlay';
+        bufField = 'modelViewOverlay';
+    end
+
+    if ~hasAttr(app, 'zobrazenieVlastnosti') || ~isstruct(app.zobrazenieVlastnosti) ...
+            || ~isfield(app.zobrazenieVlastnosti, propField)
+        return;
+    end
+    if ~hasAttr(app, bufField) || ~isstruct(app.(bufField)) ...
+            || ~isfield(app.(bufField), 'Volume') || isempty(app.(bufField).Volume)
+        return;
+    end
+
+    buf = app.(bufField);
+    props = app.zobrazenieVlastnosti.(propField);
+    props.sliceView = sliceView;
+    props.isOverlay = isOverlay;
+    props.overlayOffsetBothSides = offsetBothSides;
+    if isfield(buf, 'stats') && isstruct(buf.stats) && ~isempty(buf.stats)
+        props.stats = buf.stats;
+    end
+
+    hOld = getValidHandle(props);
+
+    if method == "surf"
+        if ~isempty(hOld)
+            validOld = hOld(isgraphics(hOld));
+            if ~isempty(validOld)
+                delete(validOld);
+            end
+        end
+        hNew = modelVisualizerSurf(buf.Volume, buf.X_grid, buf.Y_grid, buf.Z_grid, app.UIAxes, props, false);
+        props.plotHandle = hNew;
+    elseif isscalar(hOld) && isa(hOld, 'matlab.graphics.chart.primitive.Scatter')
+        ctx = prepareVisualizerData(buf.Volume, buf.X_grid, buf.Y_grid, buf.Z_grid, props, false, true);
+        if ctx.isEmpty
+            set(hOld, 'XData', [], 'YData', [], 'ZData', [], 'CData', zeros(0, 3));
+        else
+            set(hOld, 'XData', ctx.x, 'YData', ctx.y, 'ZData', ctx.z, 'CData', ctx.rgb);
+        end
+        props.plotHandle = hOld;
+    elseif isscalar(hOld) && isa(hOld, 'matlab.graphics.primitive.Patch')
+        ctx = prepareVisualizerData(buf.Volume, buf.X_grid, buf.Y_grid, buf.Z_grid, props, false, true);
+        if ctx.isEmpty
+            set(hOld, 'Vertices', zeros(0, 3), 'Faces', zeros(0, 1), 'FaceVertexCData', zeros(0, 3));
+        else
+            set(hOld, 'Vertices', [ctx.x, ctx.y, ctx.z], 'Faces', (1:numel(ctx.x))', 'FaceVertexCData', ctx.rgb);
+        end
+        props.plotHandle = hOld;
+    else
+        if ~isempty(hOld)
+            validOld = hOld(isgraphics(hOld));
+            if ~isempty(validOld)
+                delete(validOld);
+            end
+        end
+        props.plotHandle = modelVisualizer(buf.Volume, buf.X_grid, buf.Y_grid, buf.Z_grid, app.UIAxes, props, false);
+    end
+
+    app.zobrazenieVlastnosti.(propField) = props;
+end
+
+function tf = isRoleVisible(app, volumeData, roleName)
+    tf = false;
+    if strcmpi(roleName, "main")
+        if isstruct(volumeData) && isfield(volumeData, 'HlavnyZobrazeny') && ~logical(volumeData.HlavnyZobrazeny)
+            return;
+        end
+        bufField = 'modelView';
+        swName = 'ViditelnostSwitch';
+    else
+        if isstruct(volumeData) && isfield(volumeData, 'OverlayZobrazeny') && ~logical(volumeData.OverlayZobrazeny)
+            return;
+        end
+        bufField = 'modelViewOverlay';
+        swName = 'ViditelnostOverlaySwitch';
+    end
+
+    if ~hasAttr(app, bufField) || ~isstruct(app.(bufField)) ...
+            || ~isfield(app.(bufField), 'Volume') || isempty(app.(bufField).Volume)
+        return;
+    end
+    if hasAttr(app, swName) && ~isempty(app.(swName)) && hasAttr(app.(swName), 'Value')
+        tf = strcmp(app.(swName).Value, 'On');
+    else
+        tf = true;
+    end
+end
+
+function method = getRoleMethod(app, roleName)
+    method = "scatter";
+    if strcmpi(roleName, "main")
+        propField = 'Hlavny';
+        ddName = 'MetodaDropDown';
+    else
+        propField = 'Overlay';
+        ddName = 'MetodaOverlayDropDown';
+    end
+    if hasAttr(app, 'zobrazenieVlastnosti') && isstruct(app.zobrazenieVlastnosti) ...
+            && isfield(app.zobrazenieVlastnosti, propField) ...
+            && isfield(app.zobrazenieVlastnosti.(propField), 'renderMethod')
+        method = lower(strtrim(string(app.zobrazenieVlastnosti.(propField).renderMethod)));
+    end
+    if hasAttr(app, ddName) && ~isempty(app.(ddName)) && hasAttr(app.(ddName), 'Value')
+        method = lower(strtrim(string(app.(ddName).Value)));
+    end
+end
+
+function restoreHold(ax, wasHeld)
+    if ~isempty(ax) && isgraphics(ax)
+        if wasHeld
+            hold(ax, 'on');
+        else
+            hold(ax, 'off');
+        end
+    end
+end
+
+function tf = hasAttr(obj, name)
+    tf = (isobject(obj) && isprop(obj, name)) || (isstruct(obj) && isfield(obj, name));
 end
 
 function [props, sw] = resolveRole(app, targetRole)
@@ -94,14 +265,14 @@ function [props, sw] = resolveRole(app, targetRole)
             if isstruct(app.zobrazenieVlastnosti) && isfield(app.zobrazenieVlastnosti, 'Hlavny')
                 props = app.zobrazenieVlastnosti.Hlavny;
             end
-            if isprop(app, 'ViditelnostSwitch')
+            if hasAttr(app, 'ViditelnostSwitch')
                 sw = app.ViditelnostSwitch;
             end
         case "overlay"
             if isstruct(app.zobrazenieVlastnosti) && isfield(app.zobrazenieVlastnosti, 'Overlay')
                 props = app.zobrazenieVlastnosti.Overlay;
             end
-            if isprop(app, 'ViditelnostOverlaySwitch')
+            if hasAttr(app, 'ViditelnostOverlaySwitch')
                 sw = app.ViditelnostOverlaySwitch;
             end
     end

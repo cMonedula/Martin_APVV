@@ -1,11 +1,24 @@
-function [Volume, x_vec, y_vec, z_vec] = PlanesToVolume(dicom_filenames, interpolation_method, progress_message_handle)
+function [Volume, x_vec, y_vec, z_vec, provenance] = PlanesToVolume(dicom_filenames, interpolation_method, progress_message_handle, smoothOblique, normalizeOrientations, maskZeroBackground)
 %PLANESTOVOLUME Zlozi DICOM rezy z roznych rovin do jednej 3D matice.
 %   Vstup:
 %     dicom_filenames         - cell array (zoznam) ciest k DICOM suborom
-%     interpolation_method    - 'none'/'vypnutá', 'trilineárne splatovanie',
-%                               'griddedInterpolant', 'scatteredInterpolant'
-%                               alebo logical (spatna kompatibilita)
+%     interpolation_method    - 'none'/'vypnutá', 'griddedInterpolant',
+%                               'scatteredInterpolant', pripadne spätne
+%                               kompatibilne 'trilineárne splatovanie'
+%                               alebo logical
 %     progress_message_handle - rukovat na uilabel v appke (volitelne)
+%     smoothOblique           - logical (volitelne, predvolene false); pri
+%                               vypnutej interpolacii zapne trilinearne
+%                               splatovanie pre vyhladenie sikmych rezov
+%     normalizeOrientations   - logical (volitelne, predvolene false); pri
+%                               viacerych orientaciach vyrovna ich jas v
+%                               oblasti prekryvu (multiplikativne voci
+%                               referencnej skupine) pre vsetky 4 metody
+%     maskZeroBackground      - 'auto' (predvolene), true/'on', false/'off';
+%                               v rezime 'auto' nahradi presne nulove pozadie
+%                               v nezapornych DERIVED mapach (s RescaleIntercept == 0)
+%                               hodnotou NaN a pouzije normalizovanu interpolaciu,
+%                               aby sa pozadie nevtlacalo do okrajov tkaniva
 %   Vystup:
 %     Volume - 3D matica single intenzit vo fyzikalnych jednotkach (bez rescale)
 %     x_vec, y_vec, z_vec - 1D single suradnicove vektory osi (mm)
@@ -20,6 +33,9 @@ arguments
     dicom_filenames
     interpolation_method = 'none'
     progress_message_handle = false
+    smoothOblique = false
+    normalizeOrientations = false
+    maskZeroBackground = 'auto'
 end
 
     function logMsg(msg, forceDraw)
@@ -27,7 +43,7 @@ end
             forceDraw = false;
         end
         if nargin >= 1
-            if ~isempty(progress_message_handle) && isvalid(progress_message_handle)
+            if ~isempty(progress_message_handle) && isgraphics(progress_message_handle)
                 progress_message_handle.Text = msg;
                 if forceDraw
                     drawnow;
@@ -45,12 +61,15 @@ if isempty(dicom_filenames)
 end
 
 method = normalizeInterpMethod(interpolation_method);
+if method == "none" && logical(smoothOblique)
+    method = "trilinear";
+end
 
 fig = [];
 if ~isempty(progress_message_handle) && isgraphics(progress_message_handle)
     fig = ancestor(progress_message_handle, 'figure');
 end
-if ~isempty(fig) && isvalid(fig)
+if ~isempty(fig) && isgraphics(fig)
     prevPointer = fig.Pointer;
     fig.Pointer = 'watch';
     cleanupPtr = onCleanup(@() restorePointer(fig, prevPointer)); %#ok<NASGU>
@@ -120,6 +139,16 @@ if anyMissingPS
     logMsg('Upozornenie: Niektoré snímky nemajú údaj o veľkosti pixelov, použije sa mierka 1 pixel = 1 mm.', true);
 end
 
+estCols = max(1, floor(abs(max_X - min_X) / voxel_size) + 1);
+estRows = max(1, floor(abs(max_Y - min_Y) / voxel_size) + 1);
+estDepths = max(1, floor(abs(max_Z - min_Z) / voxel_size) + 1);
+estVoxels = double(estRows) * double(estCols) * double(estDepths);
+if ~isfinite(estVoxels) || estVoxels > 250e6
+    error('PlanesToVolume:GridTooLarge', ...
+        'Výsledná 3D mriežka je príliš veľká (%d × %d × %d = %.1f mil. voxelov). Skontrolujte, či vybrané sady patria k tomu istému meraniu.', ...
+        estRows, estCols, estDepths, estVoxels / 1e6);
+end
+
 x_vec = buildAxisVector(min_X, max_X, voxel_size);
 y_vec = buildAxisVector(min_Y, max_Y, voxel_size);
 z_vec = buildAxisVector(min_Z, max_Z, voxel_size);
@@ -143,6 +172,42 @@ if (method == "gridded" || method == "scattered") && (rows < 2 || cols < 2 || de
 end
 
 batchSize = 32;
+groups = {};
+
+maskZeroMode = normalizeMaskZeroMode(maskZeroBackground);
+for i = 1:num_files
+    switch maskZeroMode
+        case "auto"
+            meta(i).maskZero = meta(i).isDerived && (abs(meta(i).intercept) < 1e-12);
+        case "on"
+            meta(i).maskZero = (abs(meta(i).intercept) < 1e-12);
+        otherwise
+            meta(i).maskZero = false;
+    end
+end
+if any([meta.maskZero])
+    logMsg('Maskujem nulové pozadie v odvodených mapách (NaN mimo tkaniva).', false);
+end
+
+if logical(normalizeOrientations)
+    groups = groupParallelSlices(meta);
+    if numel(groups) >= 2
+        [gains, useParallelRead] = computeOrientationGains( ...
+            fileList, meta, groups, min_X, max_X, min_Y, max_Y, min_Z, max_Z, ...
+            voxel_size, useParallelRead, batchSize, @logMsg);
+        for g = 1:numel(groups)
+            gain = gains(g);
+            if abs(gain - 1) > 1e-6
+                gIdx = groups{g};
+                for k = 1:numel(gIdx)
+                    si = gIdx(k);
+                    meta(si).slope = meta(si).slope * gain;
+                    meta(si).intercept = meta(si).intercept * gain;
+                end
+            end
+        end
+    end
+end
 
 %% --- Faza B: zostavenie objemu podla zvolenej metody ---
 switch method
@@ -156,9 +221,10 @@ switch method
             batchFiles = fileList(bStart:bEnd);
             batchSlopes = [meta(bStart:bEnd).slope];
             batchIntercepts = [meta(bStart:bEnd).intercept];
+            batchMaskZero = [meta(bStart:bEnd).maskZero];
 
             [batchImgs, useParallelRead] = readBatchDicomImages( ...
-                batchFiles, batchSlopes, batchIntercepts, useParallelRead);
+                batchFiles, batchSlopes, batchIntercepts, batchMaskZero, useParallelRead);
 
             for b = 1:numel(batchImgs)
                 [sumVol, cntVol] = accumulateSliceImage( ...
@@ -185,9 +251,10 @@ switch method
             batchFiles = fileList(bStart:bEnd);
             batchSlopes = [meta(bStart:bEnd).slope];
             batchIntercepts = [meta(bStart:bEnd).intercept];
+            batchMaskZero = [meta(bStart:bEnd).maskZero];
 
             [batchImgs, useParallelRead] = readBatchDicomImages( ...
-                batchFiles, batchSlopes, batchIntercepts, useParallelRead);
+                batchFiles, batchSlopes, batchIntercepts, batchMaskZero, useParallelRead);
 
             for b = 1:numel(batchImgs)
                 [sumVol, wVol] = accumulateSliceTrilinear( ...
@@ -206,7 +273,9 @@ switch method
 
     case "gridded"
         logMsg('Zoskupujem rovnobežné rezy pre rýchlu interpoláciu (griddedInterpolant)...', true);
-        groups = groupParallelSlices(meta);
+        if isempty(groups)
+            groups = groupParallelSlices(meta);
+        end
         nGroups = numel(groups);
 
         sumVol = zeros(rows, cols, depths, 'double');
@@ -239,14 +308,30 @@ switch method
             if numel(s_unique) >= 2 && rows_img >= 2 && cols_img >= 2
                 r_ax = (0:rows_img-1) * ps(1);
                 c_ax = (0:cols_img-1) * ps(2);
+                finStack = isfinite(stack3D);
+                hasNaN = ~all(finStack(:));
 
                 gpuDone = false;
                 if hasGpu
-                    [runOnGpu, zBatch] = chooseGpuBatch(stack3D, rows, cols, depths);
+                    [runOnGpu, zBatch] = chooseGpuBatch(stack3D, rows, cols, depths, hasNaN);
                     if runOnGpu
                         logMsg(sprintf('Interpolujem skupinu %d/%d na GPU (FP32)...', g, nGroups), true);
+                        stack3D_g = [];
+                        mask3D_g = [];
+                        c_ax_g = []; r_ax_g = []; s_ax_g = [];
+                        r_xy_g = []; c_xy_g = []; s_xy_g = [];
+                        dz_g = []; r_q = []; c_q = []; s_q = [];
+                        valBatch = []; valDen = [];
                         try
-                            stack3D_g = gpuArray(single(stack3D));
+                            if hasNaN
+                                stackClean = single(stack3D);
+                                stackClean(~finStack) = single(0);
+                                stack3D_g = gpuArray(stackClean);
+                                mask3D_g = gpuArray(single(finStack));
+                                clear stackClean;
+                            else
+                                stack3D_g = gpuArray(single(stack3D));
+                            end
                             c_ax_g = gpuArray(single(c_ax));
                             r_ax_g = gpuArray(single(r_ax));
                             s_ax_g = gpuArray(single(s_unique(:)));
@@ -267,8 +352,19 @@ switch method
                                 c_q = c_xy_g + dz_g * single(row_dir(3));
                                 s_q = s_xy_g + dz_g * single(normal(3));
 
-                                valBatch = gather(interp3(c_ax_g, r_ax_g, s_ax_g, stack3D_g, ...
-                                    c_q, r_q, s_q, 'linear', single(NaN)));
+                                if hasNaN
+                                    valNum = gather(interp3(c_ax_g, r_ax_g, s_ax_g, stack3D_g, ...
+                                        c_q, r_q, s_q, 'linear', single(NaN)));
+                                    valDen = gather(interp3(c_ax_g, r_ax_g, s_ax_g, mask3D_g, ...
+                                        c_q, r_q, s_q, 'linear', single(0)));
+                                    valBatch = NaN(size(valNum), 'single');
+                                    ok = isfinite(valNum) & isfinite(valDen) & (valDen >= single(0.5));
+                                    valBatch(ok) = valNum(ok) ./ valDen(ok);
+                                    clear valNum ok;
+                                else
+                                    valBatch = gather(interp3(c_ax_g, r_ax_g, s_ax_g, stack3D_g, ...
+                                        c_q, r_q, s_q, 'linear', single(NaN)));
+                                end
 
                                 fin = isfinite(valBatch);
                                 if any(fin(:))
@@ -284,10 +380,10 @@ switch method
                                     g, nGroups, kzEnd, depths), false);
                             end
 
-                            clear stack3D_g c_ax_g r_ax_g s_ax_g r_xy_g c_xy_g s_xy_g dz_g r_q c_q s_q valBatch;
+                            clear stack3D_g mask3D_g c_ax_g r_ax_g s_ax_g r_xy_g c_xy_g s_xy_g dz_g r_q c_q s_q valBatch valDen;
                             gpuDone = true;
                         catch
-                            clear stack3D_g c_ax_g r_ax_g s_ax_g r_xy_g c_xy_g s_xy_g dz_g r_q c_q s_q valBatch;
+                            clear stack3D_g mask3D_g c_ax_g r_ax_g s_ax_g r_xy_g c_xy_g s_xy_g dz_g r_q c_q s_q valBatch valDen;
                             gpuDone = false;
                         end
                     end
@@ -295,7 +391,16 @@ switch method
 
                 if ~gpuDone
                     logMsg(sprintf('Interpolujem skupinu %d/%d na CPU...', g, nGroups), true);
-                    F = griddedInterpolant({r_ax, c_ax, s_unique}, stack3D, 'linear', 'none');
+                    if hasNaN
+                        stackClean = stack3D;
+                        stackClean(~finStack) = 0;
+                        F = griddedInterpolant({r_ax, c_ax, s_unique}, stackClean, 'linear', 'none');
+                        Fm = griddedInterpolant({r_ax, c_ax, s_unique}, double(finStack), 'linear', 'none');
+                        clear stackClean;
+                    else
+                        F = griddedInterpolant({r_ax, c_ax, s_unique}, stack3D, 'linear', 'none');
+                        Fm = [];
+                    end
 
                     dx = Xg - origin0(1);
                     dy = Yg - origin0(2);
@@ -309,7 +414,16 @@ switch method
                         c_q = c_xy + dz * row_dir(3);
                         s_q = s_xy + dz * normal(3);
 
-                        valSlice = F(r_q, c_q, s_q);
+                        if hasNaN
+                            valNum = F(r_q, c_q, s_q);
+                            valDen = Fm(r_q, c_q, s_q);
+                            valSlice = NaN(size(valNum));
+                            ok = isfinite(valNum) & isfinite(valDen) & (valDen >= 0.5);
+                            valSlice(ok) = valNum(ok) ./ valDen(ok);
+                        else
+                            valSlice = F(r_q, c_q, s_q);
+                        end
+
                         fin = isfinite(valSlice);
                         if any(fin(:))
                             curSum = sumVol(:, :, kz);
@@ -325,15 +439,19 @@ switch method
                                 g, nGroups, kz, depths), false);
                         end
                     end
-                    clear F;
+                    clear F Fm;
                 end
-                clear stack3D;
+                clear stack3D finStack;
             else
                 clear stack3D;
                 logMsg(sprintf('Skupina %d/%d má iba 1 unikátnu rovinu, vkladám ju priamo.', g, nGroups), true);
                 for k = 1:nG
                     si = gIdx(k);
-                    img = double(dicomread(fileList{si})) .* meta(si).slope + meta(si).intercept;
+                    raw = double(dicomread(fileList{si}));
+                    img = raw .* meta(si).slope + meta(si).intercept;
+                    if meta(si).maskZero && all(raw(:) >= 0)
+                        img(raw == 0) = NaN;
+                    end
                     [sumVol, cntVol] = accumulateSliceImage( ...
                         sumVol, cntVol, img, meta(si), ...
                         min_X, min_Y, min_Z, voxel_size, rows, cols, depths);
@@ -359,9 +477,10 @@ switch method
             batchFiles = fileList(bStart:bEnd);
             batchSlopes = [meta(bStart:bEnd).slope];
             batchIntercepts = [meta(bStart:bEnd).intercept];
+            batchMaskZero = [meta(bStart:bEnd).maskZero];
 
             [batchImgs, useParallelRead] = readBatchDicomImages( ...
-                batchFiles, batchSlopes, batchIntercepts, useParallelRead);
+                batchFiles, batchSlopes, batchIntercepts, batchMaskZero, useParallelRead);
 
             for b = 1:numel(batchImgs)
                 m = meta(bStart + b - 1);
@@ -385,6 +504,12 @@ switch method
             logMsg(sprintf('Načítavam snímky %d z %d...', bEnd, num_files), false);
         end
 
+        finMask = isfinite(all_I);
+        hasNaN = any(~finMask);
+        if hasNaN
+            all_I(~finMask) = 0;
+        end
+
         logMsg('Vypočítavam interpoláciu medzi rezmi (tento krok môže trvať dlhšie)...', true);
         F = scatteredInterpolant(all_X, all_Y, all_Z, all_I, 'linear', 'none');
         clear all_X all_Y all_Z all_I;
@@ -399,11 +524,48 @@ switch method
                 logMsg(sprintf('Dopočítavam rez %d z %d...', kz, depths), false);
             end
         end
+
+        if hasNaN
+            logMsg('Normalizujem okraje tkaniva podľa platnej masky...', true);
+            F.Values = double(finMask);
+            for kz = 1:depths
+                wSlice = F(Xg, Yg, repmat(z_vec(kz), rows, cols));
+                vSlice = Volume(:, :, kz);
+                ok = isfinite(vSlice) & isfinite(wSlice) & (wSlice >= 0.5);
+                vOut = NaN(rows, cols, 'single');
+                vOut(ok) = single(double(vSlice(ok)) ./ wSlice(ok));
+                Volume(:, :, kz) = vOut;
+            end
+            clear finMask;
+        end
 end
 
 x_vec = single(x_vec);
 y_vec = single(y_vec);
 z_vec = single(z_vec);
+
+provenance = struct( ...
+    'version', '1.2', ...
+    'createdAt', char(datetime('now', 'Format', 'yyyy-MM-dd HH:mm:ss')), ...
+    'patientIDs', {uniqueNonEmptyCell({meta.patientID})}, ...
+    'studyUIDs', {uniqueNonEmptyCell({meta.studyUID})}, ...
+    'studyDates', {uniqueNonEmptyCell({meta.studyDate})}, ...
+    'frameOfRefUIDs', {uniqueNonEmptyCell({meta.frameOfRefUID})}, ...
+    'manufacturers', {uniqueNonEmptyCell({meta.manufacturer})}, ...
+    'seriesDescriptions', {uniqueNonEmptyCell({meta.seriesDesc})}, ...
+    'imageTypes', {uniqueNonEmptyCell({meta.imageType})}, ...
+    'isDerived', any([meta.isDerived]), ...
+    'isQuantitative', ~logical(normalizeOrientations), ...
+    'interpolationMethod', char(method), ...
+    'smoothOblique', logical(smoothOblique), ...
+    'normalizeOrientations', logical(normalizeOrientations), ...
+    'maskZeroBackground', char(maskZeroMode), ...
+    'zeroMaskedSlices', nnz([meta.maskZero]), ...
+    'missingPixelSpacingCount', nnz(~[meta.hasValidPS]), ...
+    'voxelSizeMm', double(voxel_size), ...
+    'numInputFiles', num_files, ...
+    'sourceSets', {{}}, ...
+    'filterSpec', struct());
 
 logMsg('3D model bol zostavený.', true);
 end
@@ -433,13 +595,19 @@ function hasGpu = checkGpuAvailable()
     end
 end
 
-function [runOnGpu, zBatch] = chooseGpuBatch(stack3D, rows, cols, depths)
+function [runOnGpu, zBatch] = chooseGpuBatch(stack3D, rows, cols, depths, hasNaN)
+    if nargin < 5
+        hasNaN = false;
+    end
     runOnGpu = false;
     zBatch = min(32, depths);
     try
         gDev = gpuDevice();
         availMem = double(gDev.AvailableMemory);
         stackBytes = double(numel(stack3D)) * 4;
+        if hasNaN
+            stackBytes = stackBytes * 2;
+        end
         batchBytes = double(rows) * double(cols) * double(zBatch) * 4 * 6;
         if availMem > (stackBytes + batchBytes) * 1.5
             runOnGpu = true;
@@ -456,7 +624,12 @@ function [runOnGpu, zBatch] = chooseGpuBatch(stack3D, rows, cols, depths)
 end
 
 function m = readSingleDicomHeader(fname, fallbackZ)
-    info = dicominfo(fname);
+    try
+        info = dicominfo(fname);
+    catch ME
+        error('PlanesToVolume:InvalidDicom', ...
+            'Nepodarilo sa prečítať DICOM súbor "%s": %s', fname, ME.message);
+    end
 
     slope = 1;
     intercept = 0;
@@ -532,6 +705,9 @@ function m = readSingleDicomHeader(fname, fallbackZ)
     cy = pos(2) + cCorners * ps(2) * row_dir(2) + rCorners * ps(1) * col_dir(2);
     cz = pos(3) + cCorners * ps(2) * row_dir(3) + rCorners * ps(1) * col_dir(3);
 
+    isDerived = isfield(info, 'ImageType') && ~isempty(info.ImageType) ...
+        && startsWith(upper(strtrim(string(info.ImageType))), "DERIVED");
+
     m = struct( ...
         'ori', [row_dir; col_dir], ...
         'row_dir', row_dir, ...
@@ -542,6 +718,15 @@ function m = readSingleDicomHeader(fname, fallbackZ)
         'hasValidPS', hasValidPS, ...
         'slope', slope, ...
         'intercept', intercept, ...
+        'isDerived', isDerived, ...
+        'maskZero', false, ...
+        'patientID', readHeaderString(info, 'PatientID'), ...
+        'studyUID', readHeaderString(info, 'StudyInstanceUID'), ...
+        'studyDate', readHeaderString(info, 'StudyDate'), ...
+        'frameOfRefUID', readHeaderString(info, 'FrameOfReferenceUID'), ...
+        'manufacturer', readHeaderString(info, 'Manufacturer'), ...
+        'seriesDesc', readHeaderString(info, 'SeriesDescription'), ...
+        'imageType', readHeaderString(info, 'ImageType'), ...
         'rows_img', rows_img, ...
         'cols_img', cols_img, ...
         'minX', min(cx), 'maxX', max(cx), ...
@@ -549,14 +734,36 @@ function m = readSingleDicomHeader(fname, fallbackZ)
         'minZ', min(cz), 'maxZ', max(cz));
 end
 
-function [imgs, useParallelRead] = readBatchDicomImages(batchFiles, batchSlopes, batchIntercepts, useParallelRead)
+function s = readHeaderString(info, fieldName)
+    s = '';
+    if isfield(info, fieldName) && ~isempty(info.(fieldName))
+        s = char(strtrim(string(info.(fieldName))));
+    end
+end
+
+function out = uniqueNonEmptyCell(rawCells)
+    sv = strtrim(string(rawCells));
+    sv = sv(~ismissing(sv) & strlength(sv) > 0);
+    if isempty(sv)
+        out = {};
+    else
+        out = cellstr(unique(sv, 'stable'));
+    end
+end
+
+function [imgs, useParallelRead] = readBatchDicomImages(batchFiles, batchSlopes, batchIntercepts, batchMaskZero, useParallelRead)
     nBatch = numel(batchFiles);
     imgs = cell(nBatch, 1);
 
     if useParallelRead && nBatch >= 4
         try
             parfor b = 1:nBatch
-                imgs{b} = double(dicomread(batchFiles{b})) .* batchSlopes(b) + batchIntercepts(b);
+                raw = double(dicomread(batchFiles{b}));
+                img = raw .* batchSlopes(b) + batchIntercepts(b);
+                if batchMaskZero(b) && all(raw(:) >= 0)
+                    img(raw == 0) = NaN;
+                end
+                imgs{b} = img;
             end
             return;
         catch
@@ -565,7 +772,34 @@ function [imgs, useParallelRead] = readBatchDicomImages(batchFiles, batchSlopes,
     end
 
     for b = 1:nBatch
-        imgs{b} = double(dicomread(batchFiles{b})) .* batchSlopes(b) + batchIntercepts(b);
+        raw = double(dicomread(batchFiles{b}));
+        img = raw .* batchSlopes(b) + batchIntercepts(b);
+        if batchMaskZero(b) && all(raw(:) >= 0)
+            img(raw == 0) = NaN;
+        end
+        imgs{b} = img;
+    end
+end
+
+function mode = normalizeMaskZeroMode(raw)
+    if islogical(raw) || isnumeric(raw)
+        if raw
+            mode = "on";
+        else
+            mode = "off";
+        end
+        return;
+    end
+    key = lower(strtrim(string(raw)));
+    switch key
+        case {"auto", ""}
+            mode = "auto";
+        case {"on", "true", "yes", "1"}
+            mode = "on";
+        case {"off", "false", "no", "0"}
+            mode = "off";
+        otherwise
+            mode = "auto";
     end
 end
 
@@ -705,7 +939,7 @@ function [s_unique, stack3D, useParallelRead] = buildUniqueStack(fileList, meta,
     uCount = 0;
     s_unique = zeros(nG, 1);
     sumStack = zeros(rows_img, cols_img, nG);
-    cntStack = zeros(nG, 1);
+    cntStack = zeros(rows_img, cols_img, nG, 'uint16');
 
     parFlag = useParallelRead && nG >= 8;
 
@@ -715,20 +949,28 @@ function [s_unique, stack3D, useParallelRead] = buildUniqueStack(fileList, meta,
         batchFiles = fileList(idxSlice);
         batchSlopes = [meta(idxSlice).slope];
         batchIntercepts = [meta(idxSlice).intercept];
+        batchMaskZero = [meta(idxSlice).maskZero];
 
-        [batchImgs, parFlag] = readBatchDicomImages(batchFiles, batchSlopes, batchIntercepts, parFlag);
+        [batchImgs, parFlag] = readBatchDicomImages(batchFiles, batchSlopes, batchIntercepts, batchMaskZero, parFlag);
 
         for b = 1:numel(batchImgs)
             k = bStart + b - 1;
             img = batchImgs{b};
+            fin = isfinite(img);
             if uCount == 0 || abs(s_vals(k) - s_unique(uCount)) > 1e-5
                 uCount = uCount + 1;
                 s_unique(uCount) = s_vals(k);
-                sumStack(:, :, uCount) = img;
-                cntStack(uCount) = 1;
+                tmp = zeros(rows_img, cols_img);
+                tmp(fin) = img(fin);
+                sumStack(:, :, uCount) = tmp;
+                cntStack(:, :, uCount) = uint16(fin);
             else
-                sumStack(:, :, uCount) = sumStack(:, :, uCount) + img;
-                cntStack(uCount) = cntStack(uCount) + 1;
+                curS = sumStack(:, :, uCount);
+                curC = cntStack(:, :, uCount);
+                curS(fin) = curS(fin) + img(fin);
+                curC(fin) = curC(fin) + uint16(1);
+                sumStack(:, :, uCount) = curS;
+                cntStack(:, :, uCount) = curC;
             end
         end
         clear batchImgs;
@@ -739,9 +981,14 @@ function [s_unique, stack3D, useParallelRead] = buildUniqueStack(fileList, meta,
     end
 
     s_unique = s_unique(1:uCount);
-    stack3D = zeros(rows_img, cols_img, uCount);
+    stack3D = NaN(rows_img, cols_img, uCount);
     for u = 1:uCount
-        stack3D(:, :, u) = sumStack(:, :, u) ./ cntStack(u);
+        cU = cntStack(:, :, u);
+        mU = cU > 0;
+        sU = sumStack(:, :, u);
+        outU = NaN(rows_img, cols_img);
+        outU(mU) = sU(mU) ./ double(cU(mU));
+        stack3D(:, :, u) = outU;
     end
 end
 
@@ -754,8 +1001,131 @@ function vec = buildAxisVector(vMin, vMax, step)
     end
 end
 
+function [gains, useParallelRead] = computeOrientationGains( ...
+        fileList, meta, groups, min_X, max_X, min_Y, max_Y, min_Z, max_Z, ...
+        voxel_size, useParallelRead, batchSize, logMsg)
+    nGroups = numel(groups);
+    gains = ones(1, nGroups);
+    if nGroups < 2
+        return;
+    end
+
+    logMsg(sprintf('Vyrovnávam jas medzi %d orientáciami...', nGroups), true);
+
+    groupSizes = cellfun(@numel, groups);
+    [~, gRef] = max(groupSizes);
+
+    maxSpan = max([max_X - min_X, max_Y - min_Y, max_Z - min_Z]);
+    if ~isfinite(maxSpan) || maxSpan <= 0
+        return;
+    end
+    cStep = max(voxel_size, maxSpan / 32);
+    cx_vec = buildAxisVector(min_X, max_X, cStep);
+    cy_vec = buildAxisVector(min_Y, max_Y, cStep);
+    cz_vec = buildAxisVector(min_Z, max_Z, cStep);
+    cCols = numel(cx_vec);
+    cRows = numel(cy_vec);
+    cDepths = numel(cz_vec);
+
+    coarseVols = cell(1, nGroups);
+    fgThr = zeros(1, nGroups);
+    p99Vals = zeros(1, nGroups);
+
+    for g = 1:nGroups
+        gIdx = groups{g};
+        nG = numel(gIdx);
+        cSum = zeros(cRows, cCols, cDepths, 'double');
+        cCnt = zeros(cRows, cCols, cDepths, 'uint16');
+
+        for bStart = 1:batchSize:nG
+            bEnd = min(nG, bStart + batchSize - 1);
+            idxSlice = gIdx(bStart:bEnd);
+            [batchImgs, useParallelRead] = readBatchDicomImages( ...
+                fileList(idxSlice), [meta(idxSlice).slope], [meta(idxSlice).intercept], [meta(idxSlice).maskZero], useParallelRead);
+            for b = 1:numel(batchImgs)
+                [cSum, cCnt] = accumulateSliceImage( ...
+                    cSum, cCnt, batchImgs{b}, meta(idxSlice(b)), ...
+                    min_X, min_Y, min_Z, cStep, cRows, cCols, cDepths);
+            end
+            clear batchImgs;
+        end
+
+        cVol = NaN(cRows, cCols, cDepths, 'single');
+        mask = cCnt > 0;
+        if any(mask(:))
+            cVol(mask) = single(cSum(mask) ./ double(cCnt(mask)));
+            [fgThr(g), p99Vals(g)] = estimateFgThreshold(cVol(mask));
+        end
+        coarseVols{g} = cVol;
+        clear cSum cCnt mask;
+    end
+
+    vRef = coarseVols{gRef};
+    finRef = isfinite(vRef);
+    fgRef = vRef(finRef & vRef > fgThr(gRef));
+    medRef = NaN;
+    if ~isempty(fgRef)
+        medRef = double(median(fgRef));
+    end
+
+    for g = 1:nGroups
+        if g == gRef
+            continue;
+        end
+        vG = coarseVols{g};
+        finG = isfinite(vG);
+        ovMask = finRef & finG ...
+            & (vRef > fgThr(gRef)) & (vG > fgThr(g)) ...
+            & (vRef .* vG > 0) ...
+            & (abs(vG) > 1e-3 * max(1, abs(p99Vals(g))));
+
+        gain = 1;
+        if nnz(ovMask) >= 20
+            ratios = double(vRef(ovMask)) ./ double(vG(ovMask));
+            ratios = ratios(isfinite(ratios) & ratios > 0.1 & ratios < 10);
+            if ~isempty(ratios)
+                gain = median(ratios);
+            end
+        else
+            fgG = vG(finG & vG > fgThr(g));
+            if ~isempty(fgG) && isfinite(medRef) && medRef > 0
+                medG = double(median(fgG));
+                if isfinite(medG) && medG > 0
+                    gain = medRef / medG;
+                end
+            end
+        end
+
+        gains(g) = min(max(gain, 0.2), 5.0);
+    end
+end
+
+function [fgThr, p99Val] = estimateFgThreshold(vals)
+    v = double(vals(:));
+    v = v(isfinite(v));
+    if isempty(v)
+        fgThr = 0;
+        p99Val = 1;
+        return;
+    end
+    n = numel(v);
+    if n > 200000
+        v = v(round(linspace(1, n, 200000)));
+        n = numel(v);
+    end
+    v = sort(v);
+    vMin = v(1);
+    p99Idx = max(1, min(n, ceil(0.99 * n)));
+    p99Val = v(p99Idx);
+    if p99Val > vMin
+        fgThr = vMin + 0.20 * (p99Val - vMin);
+    else
+        fgThr = vMin - 1;
+    end
+end
+
 function restorePointer(fig, prevPointer)
-    if ~isempty(fig) && isvalid(fig)
+    if ~isempty(fig) && isgraphics(fig)
         fig.Pointer = prevPointer;
     end
 end

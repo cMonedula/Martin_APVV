@@ -1,6 +1,11 @@
 function volumeData = clearModelBuffers(app, volumeData, uhOhFcn)
 %CLEARMODELBUFFERS Vycisti buffery modelov a prekresli zobrazenie.
 
+    [acquired, lockCleanup] = acquireUiLock(app); %#ok<ASGLU>
+    if ~acquired
+        return;
+    end
+
     app.Stav.Text = "Čistím modelový buffer...";
 
     app.modelView = [];
@@ -24,7 +29,7 @@ function volumeData = clearModelBuffers(app, volumeData, uhOhFcn)
 
     success = true;
     try
-        redrawModelView(app, volumeData, uhOhFcn);
+        redrawModelView(app, volumeData, uhOhFcn, true);
     catch ME
         success = false;
         uhOhFcn(sprintf("Chyba pri čistení zobrazenia: %s", ME.message));
