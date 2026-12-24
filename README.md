@@ -21,7 +21,7 @@ Otvorte súbor `kod/userInterface.mlapp` a spustite ho cez App Designer (`Run` a
 
 Používateľské rozhranie obsahuje popisky a nápovedy priamo pri ovládacích prvkoch. Nasledujúce snímky zachytávajú základné rozloženie pred doplnením novších ovládacích prvkov (filtrovania podľa metadát, rozsahového posuvníka prahu, zaškrtávacích polí spracovania a ortogonálnych rezov).
 
-<img width="731" height="529" alt="gui" src="https://github.com/user-attachments/assets/54c036f5-8b9b-47a3-92d7-ef69b80c9ede" />
+<img width="1459" height="1096" alt="gui" src="https://github.com/user-attachments/assets/12e65e03-90f5-4385-ba2e-fa7e7eed2ca6" />
 
 ### Ľavý panel: záložka `Načítanie snímok`
 
@@ -47,7 +47,7 @@ Používateľské rozhranie obsahuje popisky a nápovedy priamo pri ovládacích
 > [!TIP]
 > Pri kvantitatívnych mapách T1/T2/T2* nechajte interpoláciu **vypnutú** aj **Vyrovnať jas medzi orientáciami** odznačené, aby sa namerané hodnoty v `ms` nezmenili.
 
-<img width="391" height="839" alt="ui1" src="https://github.com/user-attachments/assets/dd0dc893-1875-4c34-8668-7886dd107473" />
+<img width="377" height="1000" alt="ui1" src="https://github.com/user-attachments/assets/55d7a5c5-e42f-4506-b842-a0ca5cf1b5e0" />
 
 ## Zobrazenie a nastavenia modelov
 
